@@ -7,6 +7,11 @@ version history and the git log.
 
 ## Unreleased
 
+### Added
+- Optional `capture::FrameWriter` for saving screenshots and preview frames as
+  RGB PNGs. It checks dimensions, optionally detects blank frames, and reports
+  write errors and outstanding readbacks.
+
 ### Removed
 - The `game_save` workspace crate (`save/`). It was never published; games
   that used it keep their own copy.

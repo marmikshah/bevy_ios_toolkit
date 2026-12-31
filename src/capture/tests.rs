@@ -169,3 +169,88 @@ fn non_negative_numbers_reject_negatives_and_non_finite_values() {
         assert!(parse_non_negative(bad).is_err(), "{bad}");
     }
 }
+
+fn request_frame(app: &mut App, path: PathBuf) -> Entity {
+    use bevy::ecs::system::RunSystemOnce;
+    app.world_mut()
+        .run_system_once(
+            move |mut commands: Commands, mut frames: ResMut<FrameWriter>| {
+                frames.request(&mut commands, Screenshot::primary_window(), &path)
+            },
+        )
+        .unwrap()
+}
+
+fn deliver(app: &mut App, entity: Entity, pixel: [u8; 4]) {
+    let mut image = target_image(1, 1);
+    image.data = Some(pixel.to_vec());
+    app.world_mut()
+        .trigger(ScreenshotCaptured { entity, image });
+}
+
+#[test]
+fn frame_paths_follow_requests_even_when_readbacks_arrive_in_reverse() {
+    let dir = std::env::temp_dir().join(format!("capture-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let first = dir.join("first.png");
+    let last = dir.join("last.png");
+    let mut app = App::new();
+    app.insert_resource(FrameWriter::new(UVec2::ONE));
+    let a = request_frame(&mut app, first.clone());
+    let b = request_frame(&mut app, last.clone());
+    assert_eq!(app.world().resource::<FrameWriter>().pending(), 2);
+    deliver(&mut app, b, [16, 31, 64, 0]);
+    deliver(&mut app, b, [255; 4]);
+    assert_eq!(app.world().resource::<FrameWriter>().written(), 1);
+    deliver(&mut app, a, [0; 4]);
+    let writer = app.world().resource::<FrameWriter>();
+    assert_eq!(writer.error(), None);
+    assert_eq!(writer.pending(), 0);
+    assert_eq!(writer.written(), 2);
+    for (path, rgb) in [(first, [0, 0, 0]), (last, [16, 31, 64])] {
+        let frame = image::open(&path).unwrap();
+        assert_eq!(frame.as_rgb8().unwrap().as_raw(), &rgb);
+        std::fs::remove_file(path).unwrap();
+    }
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn failed_frames_are_never_counted_and_later_readbacks_are_drained() {
+    let mut app = App::new();
+    app.insert_resource(FrameWriter::new(UVec2::ONE).with_visibility_check(5, 1));
+    let dir = std::env::temp_dir().join(format!("rejected-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let a = request_frame(&mut app, dir.join("blank.png"));
+    let b = request_frame(&mut app, dir.join("skip.png"));
+    deliver(&mut app, a, [5, 0, 0, 255]);
+    deliver(&mut app, b, [10; 4]);
+    let writer = app.world().resource::<FrameWriter>();
+    assert!(writer.error().unwrap().contains("blank.png: only 0 pixels"));
+    assert_eq!(writer.written(), 0);
+    assert_eq!(writer.pending(), 0);
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn invalid_dimensions_unreadable_pixels_and_io_failures_surface_to_the_driver() {
+    let writer = FrameWriter::new(UVec2::ONE);
+    let mut frame = target_image(2, 1);
+    assert!(
+        writer
+            .save(&frame, Path::new("."))
+            .unwrap_err()
+            .contains("size")
+    );
+    frame = target_image(1, 1);
+    frame.data = None;
+    assert!(writer.save(&frame, Path::new(".")).is_err());
+    let mut app = App::new();
+    app.insert_resource(writer);
+    let entity = request_frame(&mut app, ".".into());
+    deliver(&mut app, entity, [200; 4]);
+    let writer = app.world().resource::<FrameWriter>();
+    assert!(writer.error().unwrap().starts_with(".: "));
+    assert_eq!(writer.written(), 0);
+    assert_eq!(writer.pending(), 0);
+}
