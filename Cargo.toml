@@ -1,6 +1,6 @@
 [package]
 name = "bevy_ios_toolkit"
-version = "0.9.1"
+version = "0.9.2"
 edition = "2024"
 license = "MIT"
 description = "Native iOS integrations for Bevy as ECS resources and messages: StoreKit IAP, Google AdMob ads, App Tracking Transparency, Game Center, review prompts, haptics and safe-area — each behind a feature and a polled C-ABI Swift bridge, with desktop fakes only where useful."
@@ -18,6 +18,7 @@ exclude = ["demo"]
 [dependencies]
 # Minimal: the bridge is pure data + ECS plumbing, no render/UI surface.
 bevy = { version = "0.19", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 # Logging only (Bevy's LogPlugin collects it); already in Bevy's graph.
@@ -36,7 +37,7 @@ platform = ["bevy/bevy_window"]
 boot-shield = ["platform", "dep:tracing", "bevy/bevy_render"]
 # `capture`: desktop offscreen-render helpers. `WinitPlugin` is named so it can
 # be disabled; `x11` is the backend winit needs to compile on Linux.
-capture = ["bevy/bevy_render", "bevy/bevy_winit", "bevy/x11"]
+capture = ["dep:image", "bevy/bevy_render", "bevy/bevy_winit", "bevy/x11"]
 att = []
 gamekit = []
 review = []

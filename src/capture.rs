@@ -4,6 +4,7 @@
 //!
 //! [`headless`] adjusts the plugin group, [`attach_image_target`] points a
 //! camera at a new image, and [`fixed_clock`] makes frame timing repeatable.
+//! Use [`FrameWriter`] to save a still or an ordered sequence of PNG frames.
 //!
 //! ```no_run
 //! use bevy::prelude::*;
@@ -24,17 +25,23 @@
 //! An image target is not eligible for Bevy's primary-window UI fallback, so
 //! mark the capture camera `IsDefaultUiCamera` when it should draw the UI.
 
-use std::time::Duration;
+use std::{
+    fs::File,
+    io::{BufWriter, Write},
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use bevy::{
     app::{PluginGroupBuilder, ScheduleRunnerPlugin},
     camera::{ImageRenderTarget, RenderTarget},
-    ecs::system::EntityCommands,
+    ecs::{entity::EntityHashMap, system::EntityCommands},
     prelude::*,
     render::{
         RenderPlugin,
         pipelined_rendering::PipelinedRenderingPlugin,
         render_resource::{TextureFormat, TextureUsages},
+        view::screenshot::{Screenshot, ScreenshotCaptured},
     },
     time::TimeUpdateStrategy,
     window::WindowResolution,
@@ -179,6 +186,171 @@ pub fn parse_non_negative(value: &str) -> Result<f32, String> {
         Ok(value)
     } else {
         Err("must be a finite non-negative number".to_string())
+    }
+}
+
+/// Saves screenshots as RGB PNG files at a fixed physical size.
+///
+/// Insert this resource once per capture session. Give each frame a distinct
+/// path when requesting it. Readbacks may complete in any order. Stop issuing
+/// requests on [`Self::error`] and wait for [`Self::pending`] to reach zero
+/// before replacing the writer. Set a timeout in the driver in case the
+/// renderer never returns a frame.
+///
+/// ```no_run
+/// use bevy::{prelude::*, render::view::screenshot::Screenshot};
+/// use bevy_ios_toolkit::capture::FrameWriter;
+///
+/// // Register this system once the camera is ready. For a still, use 1 frame.
+/// const FRAMES: usize = 60;
+/// fn record(mut commands: Commands, mut frames: ResMut<FrameWriter>,
+///           mut next: Local<usize>, mut exit: MessageWriter<AppExit>) {
+///     if let Some(error) = frames.error() {
+///         eprintln!("{error}");
+///         exit.write(AppExit::error());
+///     } else if *next < FRAMES {
+///         let path = format!("frame-{:04}.png", *next);
+///         frames.request(&mut commands, Screenshot::primary_window(), path);
+///         *next += 1;
+///     } else if frames.written() == FRAMES {
+///         exit.write(AppExit::Success);
+///     }
+/// }
+///
+/// let mut app = App::new();
+/// app.insert_resource(FrameWriter::new(UVec2::new(1280, 720)))
+///    .add_systems(Update, record);
+/// ```
+#[derive(Resource)]
+pub struct FrameWriter {
+    size: UVec2,
+    visibility: Option<(u8, usize)>,
+    pending: EntityHashMap<PathBuf>,
+    written: usize,
+    error: Option<String>,
+    blank: bool,
+    exclusive: bool,
+}
+
+impl FrameWriter {
+    /// Expect frames of this size in pixels. Dark frames are valid by default.
+    pub fn new(size: UVec2) -> Self {
+        Self {
+            size,
+            visibility: None,
+            pending: default(),
+            written: 0,
+            error: None,
+            blank: false,
+            exclusive: false,
+        }
+    }
+
+    /// Reject frames unless at least `minimum` pixels have an RGB channel
+    /// strictly above `threshold`. This can catch a camera that is still warming up.
+    pub fn with_visibility_check(mut self, threshold: u8, minimum: usize) -> Self {
+        self.visibility = Some((threshold, minimum));
+        self
+    }
+
+    /// Require each output file to be new. The check happens when the frame
+    /// is written, so an existing file is safe even if it appeared after the request.
+    pub fn create_new(mut self) -> Self {
+        self.exclusive = true;
+        self
+    }
+
+    /// Clear a failed visibility check so the caller can request another still.
+    /// Returns false for other errors, outstanding readbacks or a started sequence.
+    /// The caller chooses the warm-up delay and retry limit.
+    pub fn retry_blank(&mut self) -> bool {
+        if !self.blank || self.written != 0 || !self.pending.is_empty() {
+            return false;
+        }
+        self.blank = false;
+        self.error = None;
+        true
+    }
+
+    /// Capture a window or offscreen target and return the screenshot entity.
+    /// Request at most one screenshot per target per update. The destination
+    /// directory must exist. Each completed frame is encoded on the main thread.
+    pub fn request(
+        &mut self,
+        commands: &mut Commands,
+        screenshot: Screenshot,
+        path: impl Into<PathBuf>,
+    ) -> Entity {
+        let entity = commands.spawn(screenshot).observe(write_frame).id();
+        self.pending.insert(entity, path.into());
+        entity
+    }
+
+    /// Readbacks still outstanding, including any scheduled before a failure.
+    pub fn pending(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Number of frames successfully written to disk.
+    pub fn written(&self) -> usize {
+        self.written
+    }
+
+    /// The first failure with its destination path. Subsequent readbacks are discarded.
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    fn save(&mut self, frame: &Image, path: &Path) -> Result<(), String> {
+        if frame.size() != self.size || self.size.min_element() == 0 {
+            return Err(format!(
+                "expected non-empty size {}, got {}",
+                self.size,
+                frame.size()
+            ));
+        }
+        // Screenshots can store brightness in the alpha channel.
+        let rgb = frame
+            .clone()
+            .try_into_dynamic()
+            .map_err(|e| e.to_string())?
+            .into_rgb8();
+        if let Some((threshold, minimum)) = self.visibility {
+            let count = rgb
+                .pixels()
+                .filter(|pixel| pixel.0.iter().any(|&c| c > threshold))
+                .take(minimum)
+                .count();
+            if count < minimum {
+                self.blank = true;
+                return Err(format!(
+                    "only {count} pixels above {threshold}, expected at least {minimum}"
+                ));
+            }
+        }
+        let file = if self.exclusive {
+            File::create_new(path)
+        } else {
+            File::create(path)
+        }
+        .map_err(|e| e.to_string())?;
+        let mut output = BufWriter::new(file);
+        rgb.write_to(&mut output, image::ImageFormat::Png)
+            .map_err(|e| e.to_string())?;
+        output.flush().map_err(|e| e.to_string())
+    }
+}
+
+fn write_frame(event: On<ScreenshotCaptured>, mut writer: ResMut<FrameWriter>) {
+    let Some(path) = writer.pending.remove(&event.entity) else {
+        return;
+    };
+    if writer.error.is_some() {
+        return;
+    }
+    match writer.save(&event.image, &path) {
+        Ok(()) => writer.written += 1,
+        Err(error) => writer.error = Some(format!("{}: {error}", path.display())),
     }
 }
 
