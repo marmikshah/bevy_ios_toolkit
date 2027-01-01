@@ -5,12 +5,13 @@ format loosely [Keep a Changelog](https://keepachangelog.com). Entries begin
 from the point this file was added — earlier releases live in the crates.io
 version history and the git log.
 
-## Unreleased
+## 0.9.2
 
 ### Added
 - Optional `capture::FrameWriter` for saving screenshots and preview frames as
   RGB PNGs. It checks dimensions, optionally detects blank frames, and reports
-  write errors and outstanding readbacks.
+  write errors and outstanding readbacks. Stills can retry blank frames and
+  sequences can refuse to overwrite existing files.
 
 ### Removed
 - The `game_save` workspace crate (`save/`). It was never published; games

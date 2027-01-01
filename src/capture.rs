@@ -26,6 +26,8 @@
 //! mark the capture camera `IsDefaultUiCamera` when it should draw the UI.
 
 use std::{
+    fs::File,
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -226,6 +228,8 @@ pub struct FrameWriter {
     pending: EntityHashMap<PathBuf>,
     written: usize,
     error: Option<String>,
+    blank: bool,
+    exclusive: bool,
 }
 
 impl FrameWriter {
@@ -237,6 +241,8 @@ impl FrameWriter {
             pending: default(),
             written: 0,
             error: None,
+            blank: false,
+            exclusive: false,
         }
     }
 
@@ -245,6 +251,25 @@ impl FrameWriter {
     pub fn with_visibility_check(mut self, threshold: u8, minimum: usize) -> Self {
         self.visibility = Some((threshold, minimum));
         self
+    }
+
+    /// Require each output file to be new. The check happens when the frame
+    /// is written, so an existing file is safe even if it appeared after the request.
+    pub fn create_new(mut self) -> Self {
+        self.exclusive = true;
+        self
+    }
+
+    /// Clear a failed visibility check so the caller can request another still.
+    /// Returns false for other errors, outstanding readbacks or a started sequence.
+    /// The caller chooses the warm-up delay and retry limit.
+    pub fn retry_blank(&mut self) -> bool {
+        if !self.blank || self.written != 0 || !self.pending.is_empty() {
+            return false;
+        }
+        self.blank = false;
+        self.error = None;
+        true
     }
 
     /// Capture a window or offscreen target and return the screenshot entity.
@@ -276,7 +301,7 @@ impl FrameWriter {
         self.error.as_deref()
     }
 
-    fn save(&self, frame: &Image, path: &Path) -> Result<(), String> {
+    fn save(&mut self, frame: &Image, path: &Path) -> Result<(), String> {
         if frame.size() != self.size || self.size.min_element() == 0 {
             return Err(format!(
                 "expected non-empty size {}, got {}",
@@ -297,13 +322,22 @@ impl FrameWriter {
                 .take(minimum)
                 .count();
             if count < minimum {
+                self.blank = true;
                 return Err(format!(
                     "only {count} pixels above {threshold}, expected at least {minimum}"
                 ));
             }
         }
-        rgb.save_with_format(path, image::ImageFormat::Png)
-            .map_err(|e| e.to_string())
+        let file = if self.exclusive {
+            File::create_new(path)
+        } else {
+            File::create(path)
+        }
+        .map_err(|e| e.to_string())?;
+        let mut output = BufWriter::new(file);
+        rgb.write_to(&mut output, image::ImageFormat::Png)
+            .map_err(|e| e.to_string())?;
+        output.flush().map_err(|e| e.to_string())
     }
 }
 

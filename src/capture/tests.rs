@@ -224,17 +224,26 @@ fn failed_frames_are_never_counted_and_later_readbacks_are_drained() {
     let a = request_frame(&mut app, dir.join("blank.png"));
     let b = request_frame(&mut app, dir.join("skip.png"));
     deliver(&mut app, a, [5, 0, 0, 255]);
+    assert!(!app.world_mut().resource_mut::<FrameWriter>().retry_blank());
     deliver(&mut app, b, [10; 4]);
-    let writer = app.world().resource::<FrameWriter>();
+    let mut writer = app.world_mut().resource_mut::<FrameWriter>();
     assert!(writer.error().unwrap().contains("blank.png: only 0 pixels"));
     assert_eq!(writer.written(), 0);
     assert_eq!(writer.pending(), 0);
+    assert!(writer.retry_blank());
+    assert_eq!(writer.error(), None);
+    assert!(!writer.retry_blank());
+    let path = dir.join("blank.png");
+    let retry = request_frame(&mut app, path.clone());
+    deliver(&mut app, retry, [6, 0, 0, 255]);
+    assert_eq!(app.world().resource::<FrameWriter>().written(), 1);
+    std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(dir).unwrap();
 }
 
 #[test]
 fn invalid_dimensions_unreadable_pixels_and_io_failures_surface_to_the_driver() {
-    let writer = FrameWriter::new(UVec2::ONE);
+    let mut writer = FrameWriter::new(UVec2::ONE);
     let mut frame = target_image(2, 1);
     assert!(
         writer
@@ -249,8 +258,24 @@ fn invalid_dimensions_unreadable_pixels_and_io_failures_surface_to_the_driver() 
     app.insert_resource(writer);
     let entity = request_frame(&mut app, ".".into());
     deliver(&mut app, entity, [200; 4]);
-    let writer = app.world().resource::<FrameWriter>();
+    let mut writer = app.world_mut().resource_mut::<FrameWriter>();
+    assert!(!writer.retry_blank());
     assert!(writer.error().unwrap().starts_with(".: "));
     assert_eq!(writer.written(), 0);
     assert_eq!(writer.pending(), 0);
+}
+
+#[test]
+fn exclusive_capture_preserves_a_file_created_during_readback() {
+    let path = std::env::temp_dir().join(format!("new-{}.png", std::process::id()));
+    let mut app = App::new();
+    app.insert_resource(FrameWriter::new(UVec2::ONE).create_new());
+    let entity = request_frame(&mut app, path.clone());
+    File::create_new(&path).unwrap().write_all(b"keep").unwrap();
+    deliver(&mut app, entity, [255; 4]);
+    let writer = app.world().resource::<FrameWriter>();
+    assert!(writer.error().is_some());
+    assert_eq!(writer.written(), 0);
+    assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+    std::fs::remove_file(path).unwrap();
 }
